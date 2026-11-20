@@ -30,13 +30,20 @@ import antigravity_context_unlock as tool  # noqa: E402
 
 REAL_BINARY = tool.DEFAULT_BINARY
 
-# Exact 128-byte body of `utils.ClampCheckpointConfigForModelInfo` from the
-# verified build (`CL 1017595969` / `antigravity 2.31.0-1`).
+# Exact 352-byte body of `utils.ClampCheckpointConfigForModelInfo` from
+# `antigravity 2.33.0-1` (Linux x86-64).
 CLAMP_BODY = bytes.fromhex(
-    "4885c074644885db745f83780c00751c486353144881fa409c00007f0531d290"
-    "eb074881c2c063ffff89500c8b531485d27e1589d629ca39f10f42f20f1f4000"
-    "39700c760389700c488b48504885c9741780390074128b4b7085c97e0b8b5010"
-    "39ca0f47d1895010c3c3cccccccccccccccccccccccccccccccccccccccccccc"
+    "493b66100f86fc000000554889e54883ec20488944243048895c24380f1f4000"
+    "4885c90f84db0000004885ff0f84d200000083790c00751f486357140f1f4000"
+    "4881fa409c00007f0431d2eb074881c2c063ffff89510c8b571485d27e164189"
+    "d029f24439c6440f42c24439410c76044489410c837940037424488b41506690"
+    "4885c0747d80380074788b477085c07e718b511039c20f47d0895110eb644889"
+    "4c2440e8b8fdffff4885db75554885c07450837814007e318b487085c9ba0000"
+    "00000f4fd13950147e18488b4c24408b590c8b701429d639f30f47de89590c90"
+    "eb0c488b4c2440eb05488b4c2440837870007e0e8b51108b407039d00f42d089"
+    "5110c9c3c9c3488944240848895c241048894c241848897c2420897424286690"
+    "e89bc9abfe488b442408488b5c2410488b4c2418488b7c24208b7424280f1f00"
+    "e9bbfeffffcccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 )
 
 
@@ -147,7 +154,10 @@ class TestLocateAndPatch(unittest.TestCase):
         data, elf, syms = tool.load_binary(self.path)
         site = tool.locate_site(data, elf, syms)
         self.assertEqual(site.state, "pristine")
-        self.assertEqual(bytes(data[site.offset:site.offset + 8]), tool.ORIGINAL_SITE)
+        self.assertEqual(
+            bytes(data[site.offset:site.offset + tool.SITE_LEN]),
+            tool.ORIGINAL_SITE,
+        )
 
     def test_patch_then_verify_then_restore(self):
         with open(self.path, "rb") as fh:
@@ -159,7 +169,10 @@ class TestLocateAndPatch(unittest.TestCase):
         data, elf, syms = tool.load_binary(self.path)
         site = tool.locate_site(data, elf, syms)
         self.assertEqual(site.state, "patched")
-        self.assertEqual(bytes(data[site.offset:site.offset + 8]), tool.PATCH_PHYSICAL_MAX)
+        self.assertEqual(
+            bytes(data[site.offset:site.offset + tool.SITE_LEN]),
+            tool.PATCH_PHYSICAL_MAX,
+        )
 
         self.assertEqual(tool.main(["verify", "--binary", self.path]), 0)
 
@@ -186,7 +199,7 @@ class TestLocateAndPatch(unittest.TestCase):
             img = bytearray(fh.read())
         i = img.find(tool.ORIGINAL_SITE)
         self.assertGreater(i, 0)
-        img[i:i + 8] = b"\x0f\x0b" * 4
+        img[i:i + tool.SITE_LEN] = b"\x0f\x0b" * (tool.SITE_LEN // 2)
         with open(self.path, "wb") as fh:
             fh.write(bytes(img))
         rc = tool.main(["self-test", "--binary", self.path])
@@ -204,20 +217,22 @@ class TestLocateAndPatch(unittest.TestCase):
 
 class TestPatchBytes(unittest.TestCase):
     def test_replacement_lengths_match(self):
-        self.assertEqual(len(tool.ORIGINAL_SITE), 8)
-        self.assertEqual(len(tool.PATCH_PHYSICAL_MAX), 8)
-        self.assertEqual(len(tool.SITE_PREFIX), 30)
-        self.assertEqual(len(tool.SITE_SUFFIX), 21)
+        self.assertEqual(tool.SITE_LEN, 10)
+        self.assertEqual(len(tool.ORIGINAL_SITE), 10)
+        self.assertEqual(len(tool.PATCH_PHYSICAL_MAX), 10)
+        self.assertEqual(len(tool.SITE_PREFIX), 29)
+        self.assertEqual(len(tool.SITE_SUFFIX), 29)
         self.assertEqual(
             len(tool.CONTEXT_PRISTINE),
-            len(tool.SITE_PREFIX) + 8 + len(tool.SITE_SUFFIX),
+            len(tool.SITE_PREFIX) + tool.SITE_LEN + len(tool.SITE_SUFFIX),
         )
         self.assertEqual(len(tool.CONTEXT_PATCHED), len(tool.CONTEXT_PRISTINE))
         self.assertEqual(tool.SITE_IN_CONTEXT, len(tool.SITE_PREFIX))
 
     def test_physical_max_semantics(self):
-        self.assertEqual(tool.PATCH_PHYSICAL_MAX[:3], b"\x89\x70\x0c")
-        self.assertEqual(tool.PATCH_PHYSICAL_MAX[3:5], b"\xeb\x03")
+        self.assertEqual(tool.PATCH_PHYSICAL_MAX[:4], b"\x44\x89\x41\x0c")
+        self.assertEqual(tool.PATCH_PHYSICAL_MAX[4:6], b"\xeb\x04")
+        self.assertEqual(tool.PATCH_PHYSICAL_MAX[6:], b"\x90\x90\x90\x90")
 
     def test_context_is_prefix_plus_site_plus_suffix(self):
         self.assertEqual(
@@ -230,19 +245,21 @@ class TestPatchBytes(unittest.TestCase):
         )
 
     def test_context_is_unique_in_both_states(self):
-        backup = tool.DEFAULT_BINARY + tool.BACKUP_SUFFIX
-        if not os.path.exists(backup):
-            self.skipTest("no pristine backup to check against")
-        with open(backup, "rb") as fh:
-            pristine = fh.read()
+        if not (os.path.exists(tool.DEFAULT_BINARY) and os.access(tool.DEFAULT_BINARY, os.R_OK)):
+            self.skipTest("real engine binary not readable")
         with open(tool.DEFAULT_BINARY, "rb") as fh:
             current = fh.read()
-        self.assertEqual(pristine.count(tool.CONTEXT_PRISTINE), 1)
-        self.assertEqual(pristine.count(tool.CONTEXT_PATCHED), 0)
-        self.assertLessEqual(
+        self.assertEqual(
             current.count(tool.CONTEXT_PRISTINE) + current.count(tool.CONTEXT_PATCHED),
             1,
         )
+        backup = tool.DEFAULT_BINARY + tool.BACKUP_SUFFIX
+        if os.path.exists(backup) and os.access(backup, os.R_OK):
+            with open(backup, "rb") as fh:
+                pristine = fh.read()
+            if pristine.count(tool.CONTEXT_PRISTINE) + pristine.count(tool.CONTEXT_PATCHED) == 1:
+                self.assertEqual(pristine.count(tool.CONTEXT_PRISTINE), 1)
+                self.assertEqual(pristine.count(tool.CONTEXT_PATCHED), 0)
 
 
 class TestFailClosed(unittest.TestCase):
@@ -349,6 +366,18 @@ class TestFailClosed(unittest.TestCase):
             3,
         )
 
+    def test_rejects_legacy_231_layout(self):
+        legacy_body = bytes.fromhex(
+            "4885c074644885db745f83780c00751c486353144881fa409c00007f0531d290"
+            "eb074881c2c063ffff89500c8b531485d27e1589d629ca39f10f42f20f1f4000"
+            "39700c760389700c488b48504885c9741780390074128b4b7085c97e0b8b5010"
+            "39ca0f47d1895010c3c3cccccccccccccccccccccccccccccccccccccccccccc"
+        )
+        data = self._write(self._image(legacy_body))
+        self.assertEqual(tool.main(["patch", "--binary", self.path, "--yes"]), 3)
+        self.assertEqual(self._read(), data)
+        self.assertFalse(os.path.exists(self.backup))
+
 
 class TestBackupGuarantees(unittest.TestCase):
     """Backup existence, sidecar integrity, and single-snapshot restore guarantees."""
@@ -447,7 +476,9 @@ class TestBackupGuarantees(unittest.TestCase):
 
     def test_refresh_unsupported_build_keeps_old_pair(self):
         _, metadata = self._seed_upgrade()
-        unsupported = self.pristine.replace(tool.CONTEXT_PRISTINE, b"\x90" * 59)
+        unsupported = self.pristine.replace(
+            tool.CONTEXT_PRISTINE, b"\x90" * len(tool.CONTEXT_PRISTINE)
+        )
         self._write(self.path, unsupported)
         self.assertEqual(tool.main([
             "patch", "--binary", self.path, "--refresh-backup", "--yes",
@@ -661,14 +692,19 @@ class TestRealBinaryRoundTrip(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="ctxunlock-real-") as d:
             p = os.path.join(d, "language_server")
             backup = p + tool.BACKUP_SUFFIX
-            src = REAL_BINARY + tool.BACKUP_SUFFIX
-            if not os.path.exists(src):
-                src = REAL_BINARY
-                with open(src, "rb") as fh:
-                    raw = fh.read()
-                _, elf, syms = tool.load_binary(src)
-                if tool.locate_site(raw, elf, syms).state != "pristine":
-                    self.skipTest("no pristine binary or backup available to seed copy")
+            src = None
+            for cand in (REAL_BINARY + tool.BACKUP_SUFFIX, REAL_BINARY):
+                if not (os.path.exists(cand) and os.access(cand, os.R_OK)):
+                    continue
+                try:
+                    raw, elf, syms = tool.load_binary(cand)
+                    if tool.locate_site(raw, elf, syms).state == "pristine":
+                        src = cand
+                        break
+                except (OSError, tool.BinaryError):
+                    continue
+            if src is None:
+                self.skipTest("no readable pristine binary or backup available to seed copy")
             shutil.copy2(src, p)
             before = sha(p)
             self.assertEqual(tool.main(["patch", "--binary", p, "--yes"]), 0)
@@ -699,7 +735,7 @@ class TestRealBinaryReadOnly(unittest.TestCase):
         site = tool.locate_site(data, elf, syms)
         self.assertEqual(site.state, "pristine" if n_orig else "patched")
         self.assertEqual(
-            bytes(data[site.offset:site.offset + 8]),
+            bytes(data[site.offset:site.offset + tool.SITE_LEN]),
             tool.ORIGINAL_SITE if n_orig else tool.PATCH_PHYSICAL_MAX,
         )
 
@@ -709,7 +745,9 @@ class TestRealBinaryReadOnly(unittest.TestCase):
         self.assertIsNotNone(prof)
         mp = prof["model_profiles"]
         self.assertIn("MODEL_PLACEHOLDER_M124", mp)
+        self.assertIn("MODEL_PLACEHOLDER_M400", mp)
         self.assertIn("MODEL_PLACEHOLDER_M408", mp)
+        self.assertIn("MODEL_PLACEHOLDER_M417", mp)
 
 
 if __name__ == "__main__":

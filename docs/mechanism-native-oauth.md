@@ -4,7 +4,7 @@
 > **版本锚点**：通道机制取证基于 `antigravity 2.29.1-1`（`Built at CL: 1015941558`，`196,043,152` 字节，`SHA256: c666de77661e557a893ca7a30d9f4b280857b1870d357b07b9fb761730edfc26`；下文反汇编地址以此构建为准）；补丁解锁验证基于 `antigravity 2.31.0-1`（`Built at CL: 1017595969`，见 [《二进制补丁与脚本实现详解》](binary-patch-internals.md)）。
 > **测试通道**：Google 账号 OAuth 原生通道（`daily-cloudcode-pa.googleapis.com/v1internal:*`）。
 > **覆盖模型**：`Gemini 3.8 Flash (High)`（`MODEL_PLACEHOLDER_M318`）、`Gemini 4 Argon (High)`（`MODEL_PLACEHOLDER_M417`）。
-> **通俗导读**：如需快速了解核心结论与解锁用法，请参阅 [《原理与使用指南》](overview-and-guide.md)。
+> **关联文档**：如需快速了解核心结论，请参阅 [《原理与使用指南》](overview-and-guide.md)；完整命令选项与支持契约见 [《CLI 命令参考、安全机制与支持契约》](cli-and-support-scope.md)。
 
 ---
 

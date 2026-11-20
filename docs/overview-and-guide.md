@@ -1,9 +1,9 @@
 # 原理与使用指南：Antigravity 桌面端的上下文压缩机制与解锁方案
 
-> 本文档面向希望快速理解 Antigravity 桌面端（Electron 应用及其推理引擎 `language_server`）上下文限制成因、Token 计量口径、双通道差异以及 8 字节补丁原理的用户与开发者。底层反汇编地址、协议键树与逐轮抓包原始数据请参阅配套技术文档：
-> - [《二进制补丁与脚本实现详解》（`binary-patch-internals.md`）](binary-patch-internals.md)
-> - [《技术报告：Google OAuth 原生通道上下文机制与实测数据》（`mechanism-native-oauth.md`）](mechanism-native-oauth.md)
-> - [《技术报告：企业网关与自定义模型通道上下文机制与实测数据》（`mechanism-enterprise-gateway.md`）](mechanism-enterprise-gateway.md)
+> 本文档面向希望快速理解 Antigravity 桌面端（Electron 应用及其推理引擎 `language_server`）上下文限制成因、Token 计量口径、双通道差异以及 10 字节补丁原理的用户与开发者。配套文档导航：
+> - 全部命令选项、升级同步、Pacman Hook 与支持契约见 [《CLI 命令参考、安全机制与支持契约》（`cli-and-support-scope.md`）](cli-and-support-scope.md)
+> - 底层 ELF64 / Go `pclntab` 解析与 10 字节补丁反汇编细节见 [《二进制补丁与脚本实现详解》（`binary-patch-internals.md`）](binary-patch-internals.md)
+> - 双通道原始抓包与深度取证报告见 [《Google OAuth 原生通道技术报告》（`mechanism-native-oauth.md`）](mechanism-native-oauth.md) 与 [《企业网关通道技术报告》（`mechanism-enterprise-gateway.md`）](mechanism-enterprise-gateway.md)
 
 ---
 
@@ -57,7 +57,7 @@ $$\text{当前待发轨迹内部计数} = \underbrace{\text{上一轮为止的�
 
 ---
 
-### 1.3 为什么桌面端不能像命令行 `agy` 那样改 `settings.json` 或设环境变量，而采用 8 字节补丁？
+### 1.3 为什么桌面端不能像命令行 `agy` 那样改 `settings.json` 或设环境变量，而采用 10 字节补丁？
 
 尽管桌面端 `language_server` 与命令行工具 `/usr/bin/agy` 同源演进，但两者在配置入口与门禁结构上存在显著差异：
 
@@ -74,14 +74,14 @@ $$\text{当前待发轨迹内部计数} = \underbrace{\text{上一轮为止的�
         ├─ 2. applyFeatureProviderCheckpointOverrideConfig
         │      └─ config.MergeConfigsDedup
         │           └──► 合并目录实验策略 CASCADE_USE_EXPERIMENT_CHECKPOINTER
-        │                （Gemini 3.8 Flash / 4 Argon 策略值均为 "max_token_limit": "256000"）
+        │                （原生模型策略值为 "max_token_limit": "256000" 或 "512000"）
         └─ 3. clampAndValidateConfig
                └─ utils.ClampCheckpointConfigForModelInfo
-                    └──► 计算模型物理上界 esi = MaxTokens - MaxOutputTokens（如 983,040）
-                         • 原版逻辑：仅当 MaxTokenLimit > esi 时才写入 esi（保留 256,000）
-                         • [8 字节补丁]：改为无条件将 esi 写入 MaxTokenLimit！
+                    └──► 计算模型物理上界 r8d = MaxTokens - MaxOutputTokens（如 983,040）
+                         • 原版逻辑：仅当 MaxTokenLimit > r8d 时才写入 r8d（保留 256,000/512,000）
+                         • [10 字节补丁]：改为无条件将 r8d 写入 MaxTokenLimit，并保留后续独立摘要模型分支
    ```
-   由于第 2 步合并进来的实验策略同样携带 `"max_token_limit": "256000"`，只修改第 1 步的 `min(x, 256000)` 仍会被第 2 步打回 `256,000`。本仓库的 `antigravity_context_unlock.py` 选择在第 3 步 `utils.ClampCheckpointConfigForModelInfo` 将“条件上界截断”改为“无条件写入物理上界 `MaxTokens - MaxOutputTokens`”，仅用 **8 字节**便同时跨过了两道 `256,000` 限制，且自动适配不同模型的容量参数。
+   由于第 2 步合并进来的实验策略同样携带 `"max_token_limit"`（`256000` 或 `512000`），只修改第 1 步的 `min(x, 256000)` 仍会被第 2 步打回策略上限。本仓库的 `antigravity_context_unlock.py` 选择在第 3 步 `utils.ClampCheckpointConfigForModelInfo` 将“条件上界截断”改为“无条件写入物理上界 `MaxTokens - MaxOutputTokens`”，仅用 **10 字节**便同时跨过了两道本地限制，且自动适配不同模型的容量参数。
 
 ---
 
@@ -118,6 +118,8 @@ $$\text{当前待发轨迹内部计数} = \underbrace{\text{上一轮为止的�
 
 ## 2. 全景横向对比：桌面端原生通道 vs. 桌面端企业网关 vs. 命令行 `agy`
 
+### 2.1 架构与机制维度对比
+
 | 对比维度 | 桌面端：Google OAuth 原生通道 | 桌面端：企业网关通道 | 命令行版：`antigravity-cli`（`agy`） |
 |---|---|---|---|
 | **核心二进制** | `language_server`（Go PIE） | `language_server`（Go PIE） | `/usr/bin/agy`（Go PIE） |
@@ -128,19 +130,29 @@ $$\text{当前待发轨迹内部计数} = \underbrace{\text{上一轮为止的�
 | **独立摘要请求的协议特征** | 顶层 `requestType == "checkpoint"` | `max_completion_tokens` 降为 **`16384`** | 独立摘要生成请求 |
 | **本地 SQLite 压缩记录类型** | `steps` 表 `step_type = 23` | `steps` 表 `step_type = 23` | `steps` 表 `step_type = 23` |
 | **原生 UI 档位或环境变量覆盖** | 无 UI 切换器，无窗口覆盖环境变量 | 无独立开关，但**直接读取网关目录 `maxTokens` 计算** | 有 `/model` 三档菜单与环境变量（原版被门禁阻断） |
-| **推荐扩容方式** | **运行本仓库 8 字节补丁**（提升至 `maxTokens - maxOutputTokens`，如 `983,040`） | **免补丁**：按上游模型真实容量配置网关目录 `maxTokens` | 运行 [`agy-context-unlock`](https://github.com/MatrixC7/agy-context-unlock) 20 字节补丁 |
+| **扩容方式** | **运行本仓库 10 字节补丁**（提升至 `maxTokens - maxOutputTokens`，如 `983,040`） | **免补丁**：按上游模型真实容量配置网关目录 `maxTokens` | 运行 [`agy-context-unlock`](https://github.com/MatrixC7/agy-context-unlock) 20 字节补丁 |
+
+### 2.2 各通道与代表模型实测表现对照
+
+| 客户端与接入通道 | 代表模型（Low / Medium / High 思考强度同值） | 未修补时的本地预算与表现 | 修补后的本地预算与表现 |
+|---|---|---|---|
+| **Antigravity 桌面端**<br>Google OAuth 原生通道 | `Gemini 3.8 Flash`<br>`Gemini 4 Argon` | `max_context_tokens = 256,000`<br>（受控填充下服务端 SSE 约 **234K**、DB 估算约 **425K–438K** 时触发 `step_type = 23` 压缩） | **`max_context_tokens = 983,040`**（`1,048,576 - 65,536`，UI 显示 `983.0K`）<br>（`2.31` 实测 Flash 连续 40 轮、DB 估算达 **1,117,452** 全程 0 次压缩） |
+| **Antigravity 桌面端**<br>Google OAuth 原生通道 | `Gemini 4 Carbon` | `max_context_tokens = 256,000` | **`max_context_tokens = 786,432`**（`1,048,576 - 262,144`，UI 显示 `786.4K`，预留 256 Ki 单次最大输出） |
+| **Antigravity 桌面端**<br>Google OAuth 原生通道 | `Claude Opus 5.5`<br>`Claude Sonnet 5.5` | `max_context_tokens = 256,000`<br>（桌面端 `IDE` 子配置屏蔽了 `claude-1m_840k` 变体） | **`max_context_tokens = 872,000`**（`1,000,000 - 128,000`，UI 显示 `872.0K`） |
+| **Antigravity 桌面端**<br>企业网关通道（`apiProvider = 31`） | `<gateway>/gemini-3.8-flash-high`<br>`<gateway>/gemini-4-argon-high`<br>`<gateway>/deepseek-v4.1-flash-1017` | **默认已为 `872,000`**（当目录声明 `1,000,000 / 128,000` 时；实测 SSE 达 **625K–718K**、请求体达 **3.49 MB** 后才压缩） | **无需打二进制补丁**；需要调整预算时直接修改网关目录（`models.listSource`）返回的 `maxTokens` 与 `maxOutputTokens` |
+| *(对照)* **`antigravity-cli`（`agy`）**<br>原生通道 & 企业网关通道 | 原生及网关各模型 | 原生 Gemini 与网关模型被钳位在 **`256,000`**（CLI 下 Claude 5.5 默认命中 `840,000`），且受单模型白名单与 Feature Flag 阻断 | 需使用针对 CLI 的 20 字节补丁工具（[`agy-context-unlock`](https://github.com/MatrixC7/agy-context-unlock)）解锁 `/model` 与 `settings.json`（`"900K"` 下 Argon/Flash 为 `900,000`，Claude 5.5 / Carbon 自动钳位至物理上界 `872,000` / `786,432`） |
 
 ---
 
 ## 3. 常见认知误区与客观边界说明
 
-1. **误区：“抓包看到请求体达到 `1.35 MB`（或网关下 `3.49 MB`）且返回 `HTTP 200`，说明已经跑满了 `1.35M` / `3.49M` tokens！”**
+1. **误区：“抓包看到请求体达到 `1.35 MB`（或网关下 `3.49 MB`）且返回 `HTTP 200`，说明已经跑满了 `1.35M` / `3.49M` tokens。”**
    - **客观事实**：HTTP 请求体的**字节数（Bytes）不等于 Token 数**。实测原生通道 `1.35 MB` 的 JSON 请求体对应服务端 `promptTokenCount = 234,438` tokens；企业网关下 `3.49 MB` 的请求体对应服务端 `prompt_tokens = 625,067`（Gemini）至 `718,481`（DeepSeek）tokens。
-2. **误区：“SQLite 数据库里的 `estimated_tokens_used` 就是触发压缩的阈值，超过 `maxctx` 没压缩说明预算失效了！”**
+2. **误区：“SQLite 数据库里的 `estimated_tokens_used` 就是触发压缩的阈值，超过 `maxctx` 没压缩说明预算失效了。”**
    - **客观事实**：`estimated_tokens_used` 是事后按字节近似算法写入数据库的诊断快照，在纯英文随机词填充下约为服务端真实分词的 **1.62–1.87 倍**。在补丁解锁后（`maxctx = 983,040`），连续运行 40 轮时 `estimated_tokens_used` 达到 `1,117,452` 而未触发压缩，正是因为对应的真实混合 Token 计量尚未触及 `983,040` 上限。
-3. **误区：“打上补丁或调大网关目录 `maxTokens` 后，云端模型就能无限制接收任意长度的上下文！”**
+3. **误区：“打上补丁或调大网关目录 `maxTokens` 后，云端模型就能无限制接收任意长度的上下文。”**
    - **客观事实**：客户端补丁与目录调整**仅放宽本地客户端发起自动摘要的预算门禁**，不会改变云端推理引擎的物理上下文容量、单次超时限制或账号速率配额。若在网关目录中将某个物理上限仅 128K 的模型虚标为 `maxTokens = 2,000,000`，当真实输入超过 128K 时上游 API 将直接返回超限报错。因此，网关目录中的 `maxTokens` 应始终如实反映上游模型的真实物理容量。
-4. **误区：“在桌面端环境变量中设置 `AGY_CLI_AUTO_COMPACT_OVERRIDE=900000` 也能生效！”**
+4. **误区：“在桌面端环境变量中设置 `AGY_CLI_AUTO_COMPACT_OVERRIDE=900000` 也能生效。”**
    - **客观事实**：`AGY_CLI_AUTO_COMPACT_OVERRIDE` 是命令行版 `antigravity-cli`（`agy`）特有的环境变量，桌面端 `language_server` 二进制中不存在该字符串与读取逻辑。
-5. **注意单条用户消息的 `192 KB` 独立截断机制**：
+5. **注意单条用户消息的 `192 KB` 独立截断机制**
    - 无论会话总预算为 `256,000`、`872,000` 还是 `983,040`，桌面端引擎在 `TrajectoryConversionConfig.MaxTokensPerUserInputStep` 中默认设定单步用户输入上限为 `64,000`（按 `×3` 字节近似折算约 **`192,000` 字节**）。单次粘贴发送超过约 192 KB 的超长纯文本时，超出部分会在该条消息末尾附注 `<truncated ... bytes>`。这属于单步输入保护机制，与多轮历史累计触发的 `step_type = 23` 自动摘要互不干扰。

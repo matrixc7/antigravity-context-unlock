@@ -46,31 +46,36 @@ Verified mechanism (see docs/ for the full evidence chain)
    clamp natively (computing `MaxTokens - max(40000, MaxOutputTokens)`, e.g.
    872,000) and do not require binary patching.
 
-What the 8-byte binary patch does
----------------------------------
-`utils.ClampCheckpointConfigForModelInfo` computes the model's physical upper
-bound `esi = ctx - maxOutputTokens` (when `0 < maxOutputTokens < ctx`) and
-normally writes `[rax+0xc]` (`CheckpointConfig.MaxTokenLimit`) only when the
-existing limit exceeds `esi`. Rewriting **8 bytes** (5 changed byte values) at
-that conditional store turns it into an **unconditional store** of `esi`:
+What the 10-byte binary patch does
+----------------------------------
+In Antigravity Desktop 2.33.0-1+, `utils.ClampCheckpointConfigForModelInfo`
+takes a leading 2-register model-lookup interface (`rax`/`rbx`) followed by
+`rcx = *CheckpointConfig`, `rdi = *ModelInfo`, and `esi = maxOutputTokens`. It
+computes the planner model's physical upper bound `r8d = ctx - maxOutputTokens`
+(when `0 < maxOutputTokens < ctx`) and normally writes `[rcx+0xc]`
+(`CheckpointConfig.MaxTokenLimit`) only when the existing limit exceeds `r8d`.
+Rewriting **10 bytes** (6 changed byte values) at that conditional store turns
+it into an **unconditional store** of `r8d`:
 
-    39 70 0c 76 03 89 70 0c   cmp [rax+0xc], esi ; jbe .done ; mov [rax+0xc], esi
- -> 89 70 0c eb 03 90 90 90   mov [rax+0xc], esi ; jmp .done ; nop ; nop ; nop
+    44 39 41 0c 76 04 44 89 41 0c   cmp [rcx+0xc], r8d ; jbe .after_clamp ; mov [rcx+0xc], r8d
+ -> 44 89 41 0c eb 04 90 90 90 90   mov [rcx+0xc], r8d ; jmp .after_clamp ; nop ; nop ; nop ; nop
 
 Because the patch modifies the function body, both calls to
 `ClampCheckpointConfigForModelInfo` (pre-merge and post-merge) execute it; the
-post-merge call inside `clampAndValidateConfig` overrides the 256,000 policy
-limit with `MaxTokens - MaxOutputTokens` (e.g. `1,048,576 - 65,536 = 983,040`
-for Gemini 3.8 Flash). No immediate constant is hardcoded, all other
-`CheckpointConfig` fields (`use_model_reported_token_count`, `token_threshold`,
-`strategy`, `is_sync`) remain untouched, and `ValidateCheckpointConfigForModelInfo`
-passes cleanly for standard models (`maxOutputTokens < maxTokens`).
+post-merge call inside `clampAndValidateConfig` overrides the 256,000 / 512,000
+policy limit with `MaxTokens - MaxOutputTokens` (e.g. `1,048,576 - 65,536 =
+983,040`). The subsequent `Strategy == 3` (`CHECKPOINT_STRATEGY_CHECKPOINT_MODEL`)
+branch calling `utils.summaryModelInfo` is intentionally preserved so that
+separate summary models are still clamped to their own capacity and pass
+`ValidateCheckpointConfigForModelInfo`. No immediate constant is hardcoded, and
+all other `CheckpointConfig` fields (`use_model_reported_token_count`,
+`token_threshold`, `strategy`, `is_sync`) remain untouched.
 
 Safety guarantees
 -----------------
 * Symbols are resolved dynamically from the Go 1.18+ `pclntab` (`0xFFFFFFF1`).
-* The 8-byte patch site is anchored by a **59-byte instruction context window**
-  (30-byte prefix + 8-byte site + 21-byte suffix) that must appear **exactly
+* The 10-byte patch site is anchored by a **68-byte instruction context window**
+  (29-byte prefix + 10-byte site + 29-byte suffix) that must appear **exactly
   once** across the entire file and lie **completely** inside the target
   function's `[va, end)` range, rejecting lookalike bytes in immediates.
 * `--strict-build` optionally pins the whole-file SHA256 to `KNOWN_BUILDS`.
@@ -104,7 +109,7 @@ import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
-VERSION = "1.2.3"
+VERSION = "2.33.0"
 BACKUP_SUFFIX = ".ctxunlock-backup"
 DEFAULT_BINARY = "/opt/Antigravity/resources/bin/language_server"
 
@@ -373,87 +378,97 @@ class GoSymbols:
 
 
 # ---------------------------------------------------------------------------
-# Patch definition
+# Patch definition (Antigravity Desktop 2.33.0-1+)
 # ---------------------------------------------------------------------------
 #
 # Target function: utils.ClampCheckpointConfigForModelInfo
+# Register ABI (Go x86-64):
+#   rax, rbx = model-lookup interface (passed to utils.summaryModelInfo)
+#   rcx      = *CheckpointConfig
+#   rdi      = *ModelInfo
+#   esi      = maxOutputTokens
 #
 # Original code around the site (Intel syntax, Go compiler output):
 #
 #   .upper:
-#     mov   edx, [rbx+0x14]      ; edx = ModelInfo.MaxTokens          (ctx)
+#     mov   edx, [rdi+0x14]      ; edx = ModelInfo.MaxTokens          (ctx)
 #     test  edx, edx
-#     jle   .done                ; ctx <= 0 -> leave config alone
-#     mov   esi, edx             ; esi = ctx
-#     sub   edx, ecx             ; edx = ctx - MaxOutputTokens
-#     cmp   ecx, esi
-#     cmovb esi, edx             ; esi = (out < ctx) ? (ctx - out) : ctx
-#     nop   dword ptr [rax+0x0]
-#     cmp   [rax+0xc], esi       ; MaxTokenLimit vs bound      <-- site start
-#     jbe   .done
-#     mov   [rax+0xc], esi       ; MaxTokenLimit = bound
-#   .done:
+#     jle   .after_clamp         ; ctx <= 0 -> leave config alone
+#     mov   r8d, edx             ; r8d = ctx
+#     sub   edx, esi             ; edx = ctx - MaxOutputTokens
+#     cmp   esi, r8d
+#     cmovb r8d, edx             ; r8d = (out < ctx) ? (ctx - out) : ctx
+#     cmp   [rcx+0xc], r8d       ; MaxTokenLimit vs bound      <-- site start
+#     jbe   .after_clamp
+#     mov   [rcx+0xc], r8d       ; MaxTokenLimit = bound
+#   .after_clamp:
+#     cmp   dword ptr [rcx+0x40], 3  ; Strategy == CHECKPOINT_MODEL ?
+#     je    .summary_model
 #
-# The 8-byte site is replaced by an *unconditional* store of `esi` followed by
-# an unconditional jump past the remaining 3 bytes:
+# The 10-byte site is replaced by an *unconditional* store of `r8d` followed by
+# an unconditional jump past the remaining 4 bytes:
 #
-#     mov   [rax+0xc], esi
-#     jmp   .done
-#     nop ; nop ; nop
+#     mov   [rcx+0xc], r8d
+#     jmp   .after_clamp
+#     nop ; nop ; nop ; nop
 #
 # Net effect: MaxTokenLimit = ModelInfo.MaxTokens - MaxOutputTokens (983,040 for
 # a 1,048,576 / 65,536 model), overriding both the 256,000 provider default
-# clamp and the 256,000 experiment-policy value merged earlier.
+# clamp and the 256,000 / 512,000 experiment-policy value merged earlier, while
+# preserving the downstream Strategy == 3 (`utils.summaryModelInfo`) clamp.
 
 CLAMP_FUNC = "utils.ClampCheckpointConfigForModelInfo"
 
-# The 8-byte site itself.
-ORIGINAL_SITE = bytes.fromhex("39700c760389700c")       # cmp/jbe/mov
-PATCH_PHYSICAL_MAX = bytes.fromhex("89700ceb03909090")  # mov/jmp/nop*3
+# The 10-byte site itself.
+ORIGINAL_SITE = bytes.fromhex("4439410c76044489410c")       # cmp/jbe/mov
+PATCH_PHYSICAL_MAX = bytes.fromhex("4489410ceb0490909090")  # mov/jmp/nop*4
+SITE_LEN = len(ORIGINAL_SITE)
 
 # Surrounding context window required to match:
-#   prefix (30 bytes): tail of zero-fallback + upper-bound computation (`cmovb`)
-#   site   ( 8 bytes): conditional vs unconditional store of `[rax+0xc]`
-#   suffix (21 bytes): start of `.done` block (`MaxOutputTokens` check)
+#   prefix (29 bytes): tail of zero-fallback + upper-bound computation (`cmovb`)
+#   site   (10 bytes): conditional vs unconditional store of `[rcx+0xc]`
+#   suffix (29 bytes): Strategy==3 branch + `.done` block (`MaxOutputTokens` check)
 #
-# Requiring the full 59-byte window to be unique across the whole file and fully
-# contained inside `[fn.va, fn.end)` prevents an identical 8-byte sequence
+# Requiring the full 68-byte window to be unique across the whole file and fully
+# contained inside `[fn.va, fn.end)` prevents an identical 10-byte sequence
 # inside an instruction immediate or data table from being mistaken for code.
 SITE_PREFIX = bytes.fromhex(
     "4881c2c063ffff"      # add  rdx, -0x9c40      (zero-fallback tail)
-    "89500c"              # mov  [rax+0xc], edx
-    "8b5314"              # mov  edx, [rbx+0x14]
+    "89510c"              # mov  [rcx+0xc], edx
+    "8b5714"              # mov  edx, [rdi+0x14]
     "85d2"                # test edx, edx
-    "7e15"                # jle  .done
-    "89d6"                # mov  esi, edx
-    "29ca"                # sub  edx, ecx
-    "39f1"                # cmp  ecx, esi
-    "0f42f2"              # cmovb esi, edx
-    "0f1f4000"            # nop  DWORD PTR [rax+0x0]
+    "7e16"                # jle  .after_clamp
+    "4189d0"              # mov  r8d, edx
+    "29f2"                # sub  edx, esi
+    "4439c6"              # cmp  esi, r8d
+    "440f42c2"            # cmovb r8d, edx
 )
 SITE_SUFFIX = bytes.fromhex(
-    "488b4850"            # mov  rcx, [rax+0x50]   (.done)
-    "4885c9"              # test rcx, rcx
-    "7417"                # je   .ret
-    "803900"              # cmp  byte [rcx], 0
-    "7412"                # je   .ret
-    "8b4b70"              # mov  ecx, [rbx+0x70]
-    "85c9"                # test ecx, ecx
-    "7e0b"                # jle  .ret
+    "83794003"            # cmp  dword [rcx+0x40], 3  (.after_clamp)
+    "7424"                # je   .summary_model
+    "488b4150"            # mov  rax, [rcx+0x50]
+    "6690"                # nop  (2-byte alignment)
+    "4885c0"              # test rax, rax
+    "747d"                # je   .ret
+    "803800"              # cmp  byte [rax], 0
+    "7478"                # je   .ret
+    "8b4770"              # mov  eax, [rdi+0x70]
+    "85c0"                # test eax, eax
+    "7e71"                # jle  .ret
 )
 CONTEXT_PRISTINE = SITE_PREFIX + ORIGINAL_SITE + SITE_SUFFIX
 CONTEXT_PATCHED = SITE_PREFIX + PATCH_PHYSICAL_MAX + SITE_SUFFIX
 
-# Byte offset of the 8-byte site within the 59-byte context window.
+# Byte offset of the 10-byte site within the 68-byte context window.
 SITE_IN_CONTEXT = len(SITE_PREFIX)
 
-# Whole-file SHA256 digests of builds verified end-to-end.
+# Whole-file SHA256 digests of known builds.
 KNOWN_BUILDS = {
-    # CL 1017595969, Antigravity desktop 2.31.0-1 (Linux x86-64)
-    "e49711c4f7b2fa0e62c0e130c9566579423094b63647bdce82f4ddd81eeb983f":
-        "pristine: CL 1017595969 / antigravity 2.31.0-1",
-    "a1ceb2f2064835273524310592dc35998767f6bec81d05882117b9d1b85c7e6e":
-        "patched : CL 1017595969 / antigravity 2.31.0-1",
+    # Antigravity desktop 2.33.0-1 (Linux x86-64)
+    "6bc1f046c4974fb4cfa52733ae7857115cd22af415e1bcfbff8bcadc38bdc97b":
+        "pristine: antigravity 2.33.0-1",
+    "993f16e60f7cbbeea6b6c63cef30aac584ccf09e094382d2909f9e0010cc5bc1":
+        "patched : antigravity 2.33.0-1",
 }
 
 
@@ -497,8 +512,8 @@ def locate_site(data: bytes, elf: ELFFile, syms: GoSymbols,
 
       1. the owning function resolves from pclntab and maps into an executable
          segment;
-      2. the 59-byte context signature occurs *exactly once* in the whole file;
-      3. the entire 59-byte context window lies inside the owning function's
+      2. the 68-byte context signature occurs *exactly once* in the whole file;
+      3. the entire 68-byte context window lies inside the owning function's
          `[va, end)` range;
       4. the file is in *exactly one* of the two known states (pristine or
          patched). A file carrying both forms, or neither, is refused.
@@ -545,7 +560,7 @@ def locate_site(data: bytes, elf: ELFFile, syms: GoSymbols,
         )
 
     if not patched:
-        if bytes(data[off:off + 8]) != ORIGINAL_SITE:
+        if bytes(data[off:off + SITE_LEN]) != ORIGINAL_SITE:
             raise BinaryError("internal: pristine context but site bytes differ")
 
     return Site(
@@ -768,8 +783,9 @@ def cmd_self_test(args) -> int:
         mp = prof.get("model_profiles") or {}
         print(f"\nembedded profiles @ {prof['_offset']:#x} ({prof['_length']:,} bytes), "
               f"{len(mp)} entries")
-        for name in ("MODEL_PLACEHOLDER_M124", "MODEL_PLACEHOLDER_M318",
-                     "MODEL_PLACEHOLDER_M408", "MODEL_PLACEHOLDER_M400"):
+        for name in ("MODEL_PLACEHOLDER_M124", "MODEL_PLACEHOLDER_M400",
+                     "MODEL_PLACEHOLDER_M408", "MODEL_PLACEHOLDER_M417",
+                     "MODEL_PLACEHOLDER_M432", "MODEL_PLACEHOLDER_M667"):
             entry = mp.get(name)
             if not isinstance(entry, dict):
                 continue
@@ -792,7 +808,7 @@ def _pairs_with(pristine: bytes, bsite: Site, current_digest: str,
     if cur_site.state == "pristine":
         return _sha256(pristine) == current_digest
     expect = bytearray(pristine)
-    expect[bsite.offset:bsite.offset + 8] = PATCH_PHYSICAL_MAX
+    expect[bsite.offset:bsite.offset + SITE_LEN] = PATCH_PHYSICAL_MAX
     return _sha256(bytes(expect)) == current_digest
 
 
@@ -915,15 +931,15 @@ def cmd_patch(args) -> int:
 
     buf = bytearray(data)
     off = site.offset
-    if bytes(buf[off:off + 8]) != ORIGINAL_SITE:
+    if bytes(buf[off:off + SITE_LEN]) != ORIGINAL_SITE:
         raise BinaryError("byte mismatch immediately before write; aborted")
-    buf[off:off + 8] = PATCH_PHYSICAL_MAX
+    buf[off:off + SITE_LEN] = PATCH_PHYSICAL_MAX
     atomic_write(path, bytes(buf))
 
     after = read_file(path)
     after_digest = _sha256(after)
     print(f"after  : {after_digest}")
-    ok = after[off:off + 8] == PATCH_PHYSICAL_MAX
+    ok = after[off:off + SITE_LEN] == PATCH_PHYSICAL_MAX
     if ok:
         elf2 = ELFFile(after)
         site2 = locate_site(after, elf2, GoSymbols(elf2), strict_build=False)

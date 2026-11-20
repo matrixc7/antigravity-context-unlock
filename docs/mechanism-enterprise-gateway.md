@@ -3,7 +3,7 @@
 > **取证对象**：Antigravity 桌面端推理引擎 `/opt/Antigravity/resources/bin/language_server`（`antigravity 2.29.1-1`，`Built at CL: 1015941558`，Linux x86-64，`SHA256: c666de77661e557a893ca7a30d9f4b280857b1870d357b07b9fb761730edfc26`）。
 > **测试通道**：企业网关模式（`~/.antigravity/settings.json` 配置 `gateway` + `models.listSource`，或 `AGY_LLM_GATEWAY_*` 环境变量；`wireProtocol: "openai"`）。
 > **覆盖模型**：`<gateway>/gemini-3.8-flash-high`（`MODEL_PLACEHOLDER_M340`）、`<gateway>/gemini-4-argon-high`（`MODEL_PLACEHOLDER_M363`）、`<gateway>/deepseek-v4.1-flash-1017`（`MODEL_PLACEHOLDER_M345`）。（注：实验环境中 `<gateway>` 为 13 字符网关前缀。）
-> **通俗导读**：如需快速了解核心结论与配置原则，请参阅 [《原理与使用指南》](overview-and-guide.md)。
+> **关联文档**：如需快速了解核心结论，请参阅 [《原理与使用指南》](overview-and-guide.md)；完整命令选项与支持契约见 [《CLI 命令参考、安全机制与支持契约》](cli-and-support-scope.md)。
 
 ---
 
@@ -57,11 +57,11 @@
 6515500: cmp  edx, 0x18                   ; 24 = API_PROVIDER_GOOGLE_GEMINI
 6515503: je   651550e                     ; -> 进入 min(x, 256000) 钳位分支
 6515505: cmp  edx, 0x1a                   ; 26 = API_PROVIDER_ANTHROPIC_VERTEX
-6515508: jne  6515851                     ; ★ 网关模型 provider == 31 (0x1f)，直接跳至 0x6515851！
+6515508: jne  6515851                     ; ★ 网关模型 provider == 31 (0x1f)，直接跳至 0x6515851
 ...
 6515942: call 6515140                     ; 调用 utils.GetDefaultCheckpointConfigForModel
 6515954: cmp  DWORD PTR [rdx+0x14], 0x0   ; ModelInfo.MaxTokens <= 0 ?
-6515958: jg   6515961                     ; MaxTokens > 0 时直接返回算出的预算，不做 256K 钳位！
+6515958: jg   6515961                     ; MaxTokens > 0 时直接返回算出的预算，不做 256K 钳位
 651595a: mov  DWORD PTR [rax+0xc], 0x3e800 ; 仅当目录未提供正数 MaxTokens 时兜底填 256,000
 ```
 
